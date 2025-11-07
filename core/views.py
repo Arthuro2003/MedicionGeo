@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import tempfile
 
 import cv2
 import numpy as np
@@ -506,43 +507,50 @@ class DownloadReportView(LoginRequiredMixin, View):
 
 
 class ArucoCheckView(LoginRequiredMixin, View):
-  http_method_names = ['get']
+    http_method_names = ['get']
 
-  def get(self, request, image_pk):
-    image = get_object_or_404(ProjectImage, pk=image_pk, project__created_by=request.user)
-    image_path = image.image.path if image.image else None
-    if not image_path or not os.path.exists(image_path):
-      return JsonResponse({'error': 'Image file not found', 'aruco_found': False}, status=404)
+    def get(self, request, image_pk):
+        image = get_object_or_404(ProjectImage, pk=image_pk, project__created_by=request.user)
 
-    try:
-      img = cv2.imread(image_path)
-      if img is None:
-        return JsonResponse({'error': 'Unable to read image', 'aruco_found': False}, status=500)
+        # Comprobación simplificada
+        if not image.image:
+            return JsonResponse({'error': 'Image file not found', 'aruco_found': False}, status=404)
 
-      gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-      try:
-        aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_5X5_50)
-        aruco_params = cv2.aruco.DetectorParameters()
-        detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
-        corners_list, ids, _ = detector.detectMarkers(gray)
-      except Exception:
-        corners_list, ids = None, None
+        try:
+            with tempfile.NamedTemporaryFile() as temp_file:
+                with image.image.open('rb') as remote_file:
+                    temp_file.write(remote_file.read())
 
-      if ids is None or len(ids) == 0:
-        return JsonResponse({'aruco_found': False, 'ids': []})
+                img = cv2.imread(temp_file.name)
 
-      c = corners_list[0].reshape((4, 2))
-      lado1 = np.linalg.norm(c[0] - c[1])
-      lado2 = np.linalg.norm(c[1] - c[2])
-      lado3 = np.linalg.norm(c[2] - c[3])
-      lado4 = np.linalg.norm(c[3] - c[0])
-      avg_pixels = float(np.mean([lado1, lado2, lado3, lado4]))
 
-      return JsonResponse({'aruco_found': True, 'side_px': avg_pixels, 'ids': ids.flatten().tolist()})
-    except Exception as e:
-      logging.exception('Error in aruco_check')
-      return JsonResponse({'aruco_found': False, 'error': str(e)}, status=500)
+            if img is None:
+                return JsonResponse({'error': 'Unable to read image', 'aruco_found': False}, status=500)
 
+            # LÍNEA CORREGIDA
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            try:
+                aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_5X5_50)
+                aruco_params = cv2.aruco.DetectorParameters()
+                detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
+                corners_list, ids, _ = detector.detectMarkers(gray)
+            except Exception:
+                corners_list, ids = None, None
+
+            if ids is None or len(ids) == 0:
+                return JsonResponse({'aruco_found': False, 'ids': []})
+
+            c = corners_list[0].reshape((4, 2))
+            lado1 = np.linalg.norm(c[0] - c[1])
+            lado2 = np.linalg.norm(c[1] - c[2])
+            lado3 = np.linalg.norm(c[2] - c[3])
+            lado4 = np.linalg.norm(c[3] - c[0])
+            avg_pixels = float(np.mean([lado1, lado2, lado3, lado4]))
+
+            return JsonResponse({'aruco_found': True, 'side_px': avg_pixels, 'ids': ids.flatten().tolist()})
+        except Exception as e:
+            logging.exception('Error in aruco_check')
+            return JsonResponse({'aruco_found': False, 'error': str(e)}, status=500)
 
 class ImageDataAPIView(LoginRequiredMixin, View):
   http_method_names = ['get']
@@ -599,131 +607,143 @@ class ImageDataAPIView(LoginRequiredMixin, View):
 
 
 class ProcessImageDetectionView(LoginRequiredMixin, View):
-  http_method_names = ['post']
+    http_method_names = ['post']
 
-  def post(self, request, image_pk):
-    image = get_object_or_404(ProjectImage, pk=image_pk, project__created_by=request.user)
-    logger = logging.getLogger(__name__)
-    created_shapes_summary = []
-    created_measurements_summary = []
-
-    try:
-      image.shapes.filter(is_auto_detected=True).delete()
-      logger.info(f"Limpieza de detecciones anteriores para la imagen {image.pk} completada.")
-    except Exception as e:
-      logger.exception(f'Error al limpiar detecciones para la imagen {image.pk}: {e}')
-
-    try:
-      detection = detect_and_annotate(image.image.path, aruco_real_size_cm=5.0)
-    except Exception as e:
-      logger.exception(f"Error en 'detect_and_annotate' para la imagen {image.pk}: {e}")
-      return JsonResponse({'status': 'error', 'message': f"Error al procesar la imagen: {e}"}, status=500)
-
-    results = detection.get('results', [])
-    pixels_per_cm = detection.get('pixels_per_cm')
-
-    if pixels_per_cm:
-      try:
-        image.is_calibrated = True
-        image.calibration_data.update({
-          'reference': 'aruco', 'pixels_per_cm': pixels_per_cm, 'unit': 'cm',
-          'annotated_url': detection.get('annotated_url')
-        })
-        image.save()
-      except Exception as e:
-        logger.exception('Falló al guardar datos de calibración para la imagen %s: %s', image.pk, e)
-
-    for obj in results:
-      try:
-        idx = obj.get('index')
-        detected_label = str(obj.get('shape') or 'Objeto')
-        shape_type_field = 'polygon'
-        if 'círculo' in detected_label.lower():
-          shape_type_field = 'circle'
-        elif 'triángulo' in detected_label.lower():
-          shape_type_field = 'triangle'
-        elif 'rectángulo' in detected_label.lower():
-          shape_type_field = 'rectangle'
-
-        shape_name = f"{detected_label.capitalize()} ({idx})"
-        points = [{'x': p[0], 'y': p[1]} for p in obj.get('box_px', [])]
-
-        gs = GeometricShape.objects.create(
-          image=image, name=shape_name, shape_type=shape_type_field,
-          points=points, detected_label=detected_label, properties=obj,
-          is_auto_detected=True
-        )
-        created_shapes_summary.append({'id': str(gs.id), 'name': gs.name})
-
-        measurement_defs = {'area': ('Área', 'area_px', 'area_cm2', 'cm²'),
-                            'perimeter': ('Perímetro', 'perimeter_px', 'perimeter_cm', 'cm'),
-                            'width': ('Ancho', 'w_px', 'w_cm', 'cm'), 'height': ('Alto', 'h_px', 'h_cm', 'cm'),
-                            'radius': ('Radio', 'radius_px', 'radius_cm', 'cm'),
-                            'diameter': ('Diámetro', 'diameter_px', 'diameter_cm', 'cm')}
-        for key, (name, px, real, unit) in measurement_defs.items():
-          if px in obj and real in obj:
-            meas = Measurement.objects.create(image=image, shape=gs, name=f"{name} {gs.name}", measurement_type=key,
-                                              value_pixels=obj[px], value_real=obj[real], unit=unit)
-            created_measurements_summary.append({'id': str(meas.id), 'name': meas.name})
-
-      except Exception as e:
-        logger.exception(f"Falló al guardar el objeto detectado {obj.get('index', 'N/A')}: {e}")
-        continue
-
-    email_sent = False
-    try:
-      preferences = UserPreferences.get_or_create_for_user(request.user)
-      if preferences.email_notifications and request.user.email and results:
-        subject = f"Detección completada: {len(results)} objeto(s) en '{image.name}'"
-
-        body_lines = [
-          f"Estimado/a {request.user.first_name or request.user.username},",
-          f"\nLa detección automática sobre la imagen '{image.name}' ha finalizado. Se han detectado {len(results)} objeto(s).",
-          "\nResumen de las mediciones:"
-        ]
-        for obj in results:
-          line = f"- {obj.get('shape', 'Objeto')} ({obj.get('index')}): Área={obj.get('area_cm2', 0):.2f} cm², Perímetro={obj.get('perimeter_cm', 0):.2f} cm"
-          body_lines.append(line)
-
-        body_lines.append(f"\nPuede ver los resultados detallados en el siguiente enlace:")
-        image_url = request.build_absolute_uri(reverse('core:image_detail', kwargs={'pk': image.pk}))
-        body_lines.append(image_url)
-        body_lines.append("\nAtentamente,\nEl equipo de Medición Geométrica")
-
-        email = EmailMessage(
-          subject, '\n'.join(body_lines),
-          settings.DEFAULT_FROM_EMAIL, [request.user.email]
-        )
+    def post(self, request, image_pk):
+        image = get_object_or_404(ProjectImage, pk=image_pk, project__created_by=request.user)
+        logger = logging.getLogger(__name__)
+        created_shapes_summary = []
+        created_measurements_summary = []
 
         try:
-          generator = ReportGenerator(image.project)
-          pdf_path = generator.generate_pdf_for_image(image)
-          excel_path = generator.generate_excel_for_image(image)
-          if pdf_path and os.path.exists(pdf_path):
-            email.attach_file(pdf_path)
-          if excel_path and os.path.exists(excel_path):
-            email.attach_file(excel_path)
-        except Exception as report_error:
-          logger.error(f"No se pudieron adjuntar los reportes al email: {report_error}")
+            image.shapes.filter(is_auto_detected=True).delete()
+            logger.info(f"Limpieza de detecciones anteriores para la imagen {image.pk} completada.")
+        except Exception as e:
+            logger.exception(f'Error al limpiar detecciones para la imagen {image.pk}: {e}')
 
-        sent_count = email.send(fail_silently=False)
-        email_sent = sent_count > 0
+        try:
+            # --- INICIO DE LA CORRECCIÓN ---
+            detection_result = {}
+            with tempfile.NamedTemporaryFile() as temp_file:
+                with image.image.open('rb') as remote_file:
+                    temp_file.write(remote_file.read())
 
-    except Exception as email_error:
-      logger.exception(
-        f"Falló el envío de la notificación por email para el usuario {request.user.username}: {email_error}")
+                # Pasamos la ruta del archivo temporal a tu función de detección
+                detection_result = detect_and_annotate(temp_file.name, aruco_real_size_cm=5.0)
+            # El archivo temporal se borra automáticamente
+            # --- FIN DE LA CORRECCIÓN ---
 
-    return JsonResponse({
-      'status': 'success',
-      'message': f'Detección completada. {len(results)} objetos encontrados.',
-      'results': results,
-      'shapes': created_shapes_summary,
-      'measurements': created_measurements_summary,
-      'annotated_url': detection.get('annotated_url'),
-      'email_sent': email_sent,
-      'calibration_unit': image.calibration_unit,
-      'scale_factor': pixels_per_cm
-    })
+        except Exception as e:
+            logger.exception(f"Error en 'detect_and_annotate' para la imagen {image.pk}: {e}")
+            return JsonResponse({'status': 'error', 'message': f"Error al procesar la imagen: {e}"}, status=500)
+
+        # Asegúrate de usar la variable donde guardaste el resultado
+        results = detection_result.get('results', [])
+        pixels_per_cm = detection_result.get('pixels_per_cm')
+
+        if pixels_per_cm:
+            try:
+                image.is_calibrated = True
+                image.calibration_data.update({
+                    'reference': 'aruco', 'pixels_per_cm': pixels_per_cm, 'unit': 'cm',
+                    'annotated_url': detection_result.get('annotated_url')
+                })
+                image.save()
+            except Exception as e:
+                logger.exception('Falló al guardar datos de calibración para la imagen %s: %s', image.pk, e)
+
+        for obj in results:
+            try:
+                idx = obj.get('index')
+                detected_label = str(obj.get('shape') or 'Objeto')
+                shape_type_field = 'polygon'
+                if 'círculo' in detected_label.lower():
+                    shape_type_field = 'circle'
+                elif 'triángulo' in detected_label.lower():
+                    shape_type_field = 'triangle'
+                elif 'rectángulo' in detected_label.lower():
+                    shape_type_field = 'rectangle'
+
+                shape_name = f"{detected_label.capitalize()} ({idx})"
+                points = [{'x': p[0], 'y': p[1]} for p in obj.get('box_px', [])]
+
+                gs = GeometricShape.objects.create(
+                    image=image, name=shape_name, shape_type=shape_type_field,
+                    points=points, detected_label=detected_label, properties=obj,
+                    is_auto_detected=True
+                )
+                created_shapes_summary.append({'id': str(gs.id), 'name': gs.name})
+
+                measurement_defs = {'area': ('Área', 'area_px', 'area_cm2', 'cm²'),
+                                    'perimeter': ('Perímetro', 'perimeter_px', 'perimeter_cm', 'cm'),
+                                    'width': ('Ancho', 'w_px', 'w_cm', 'cm'), 'height': ('Alto', 'h_px', 'h_cm', 'cm'),
+                                    'radius': ('Radio', 'radius_px', 'radius_cm', 'cm'),
+                                    'diameter': ('Diámetro', 'diameter_px', 'diameter_cm', 'cm')}
+                for key, (name, px, real, unit) in measurement_defs.items():
+                    if px in obj and real in obj:
+                        meas = Measurement.objects.create(image=image, shape=gs, name=f"{name} {gs.name}",
+                                                          measurement_type=key,
+                                                          value_pixels=obj[px], value_real=obj[real], unit=unit)
+                        created_measurements_summary.append({'id': str(meas.id), 'name': meas.name})
+
+            except Exception as e:
+                logger.exception(f"Falló al guardar el objeto detectado {obj.get('index', 'N/A')}: {e}")
+                continue
+
+        email_sent = False
+        try:
+            preferences = UserPreferences.get_or_create_for_user(request.user)
+            if preferences.email_notifications and request.user.email and results:
+                subject = f"Detección completada: {len(results)} objeto(s) en '{image.name}'"
+
+                body_lines = [
+                    f"Estimado/a {request.user.first_name or request.user.username},",
+                    f"\nLa detección automática sobre la imagen '{image.name}' ha finalizado. Se han detectado {len(results)} objeto(s).",
+                    "\nResumen de las mediciones:"
+                ]
+                for obj in results:
+                    line = f"- {obj.get('shape', 'Objeto')} ({obj.get('index')}): Área={obj.get('area_cm2', 0):.2f} cm², Perímetro={obj.get('perimeter_cm', 0):.2f} cm"
+                    body_lines.append(line)
+
+                body_lines.append(f"\nPuede ver los resultados detallados en el siguiente enlace:")
+                image_url = request.build_absolute_uri(reverse('core:image_detail', kwargs={'pk': image.pk}))
+                body_lines.append(image_url)
+                body_lines.append("\nAtentamente,\nEl equipo de Medición Geométrica")
+
+                email = EmailMessage(
+                    subject, '\n'.join(body_lines),
+                    settings.DEFAULT_FROM_EMAIL, [request.user.email]
+                )
+
+                try:
+                    generator = ReportGenerator(image.project)
+                    pdf_path = generator.generate_pdf_for_image(image)
+                    excel_path = generator.generate_excel_for_image(image)
+                    if pdf_path and os.path.exists(pdf_path):
+                        email.attach_file(pdf_path)
+                    if excel_path and os.path.exists(excel_path):
+                        email.attach_file(excel_path)
+                except Exception as report_error:
+                    logger.error(f"No se pudieron adjuntar los reportes al email: {report_error}")
+
+                sent_count = email.send(fail_silently=False)
+                email_sent = sent_count > 0
+
+        except Exception as email_error:
+            logger.exception(
+                f"Falló el envío de la notificación por email para el usuario {request.user.username}: {email_error}")
+
+        return JsonResponse({
+            'status': 'success',
+            'message': f'Detección completada. {len(results)} objetos encontrados.',
+            'results': results,
+            'shapes': created_shapes_summary,
+            'measurements': created_measurements_summary,
+            'annotated_url': detection_result.get('annotated_url'),
+            'email_sent': email_sent,
+            'calibration_unit': image.calibration_unit,
+            'scale_factor': pixels_per_cm
+        })
 
 
 class PreviewImagePDFView(LoginRequiredMixin, View):

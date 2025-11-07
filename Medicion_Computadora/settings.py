@@ -8,7 +8,10 @@ and otherwise reads values from the process environment (os.environ).
 import os
 from pathlib import Path
 
+# Cargar las variables de entorno desde el archivo .env
+
 from dotenv import load_dotenv
+load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -46,7 +49,26 @@ INSTALLED_APPS = [
   'crispy_forms',
   'crispy_bootstrap5',
   'core.apps.CoreConfig',
+    'storages',
 ]
+
+#AWS
+
+AWS_ACCESS_KEY_ID = os.environ.get('AWS_ACCESS_KEY_ID')
+AWS_SECRET_ACCESS_KEY = os.environ.get('AWS_SECRET_ACCESS_KEY')
+
+AWS_STORAGE_BUCKET_NAME = 'proyecto-s3-bucket'
+AWS_S3_FILE_OVERWRITE = False
+AWS_S3_CUSTOM_DOMAIN = f'{AWS_STORAGE_BUCKET_NAME}.s3.amazonaws.com'
+
+STORAGES = {
+    'default': {
+        'BACKEND': 'storages.backends.s3boto3.S3Boto3Storage',
+    },
+    'staticfiles': {
+        'BACKEND': 'storages.backends.s3boto3.S3Boto3Storage',
+    }
+}
 
 if DEBUG:
   try:
